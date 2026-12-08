@@ -49,6 +49,15 @@ function beginWeatherAppearance() {
 }
 var fontSize = Number(localStorage.getItem("FONT_SIZE")) > 24 ? 28 : 24;
 var customPersona = localStorage.getItem("CUSTOM_PERSONA") || ""; 
+var startListeningOnLaunch = localStorage.getItem('START_LISTENING_ON_LAUNCH') !== 'false';
+var skipTranscriptReview = localStorage.getItem('SKIP_TRANSCRIPT_REVIEW') !== 'false';
+var receivedDictationIds = [];
+try {
+  var savedReceipts = JSON.parse(localStorage.getItem('DICTATION_RECEIPTS') || '[]');
+  if (Array.isArray(savedReceipts)) receivedDictationIds = savedReceipts;
+} catch (error) {
+  console.log('Could not load dictation receipts');
+}
 
 // Restore dynamic dropdown configurations with updated default
 var geminiModel = localStorage.getItem("GEMINI_MODEL") || "gemini-3.8-flash"; 
@@ -323,6 +332,13 @@ if(true){
 var clayConfig = [
   { "type": "heading", "defaultValue": "WISP — Wrist Intelligence & Speech Portal" }, 
   {type: 'section', items: [
+    {type: 'heading', defaultValue: 'Dictation'},
+    {type: 'toggle', messageKey: 'START_LISTENING_ON_LAUNCH', label: 'Start listening on launch',
+      defaultValue: startListeningOnLaunch},
+    {type: 'toggle', messageKey: 'SKIP_TRANSCRIPT_REVIEW', label: 'Skip transcript review',
+      description: 'Send automatically once Pebble finishes transcribing.', defaultValue: skipTranscriptReview}
+  ]},
+  {type: 'section', items: [
     {type: 'heading', defaultValue: 'Appearance'},
     {type: 'select', messageKey: 'APPEARANCE_MODE', label: 'Theme', defaultValue: appearanceMode,
       description: 'Auto follows sunrise and sunset. Without saved times, Day runs from 7 a.m. to 7 p.m.',
@@ -523,7 +539,9 @@ Pebble.addEventListener('showConfiguration', function() {
     GEMINI_MODEL: geminiModel,
     TEST_GEMINI: false,
     TTS_VOICE: ttsVoice,
-    APPEARANCE_MODE: appearanceMode
+    APPEARANCE_MODE: appearanceMode,
+    START_LISTENING_ON_LAUNCH: startListeningOnLaunch,
+    SKIP_TRANSCRIPT_REVIEW: skipTranscriptReview
   });
   Pebble.openURL(clay.generateUrl());
 });
@@ -597,6 +615,17 @@ Pebble.addEventListener('webviewclosed', function(e) {
     localStorage.setItem("FONT_SIZE", fontSize);         
     sendFontSize(2);
   }
+  if (settings.START_LISTENING_ON_LAUNCH) {
+    var startListening = settings.START_LISTENING_ON_LAUNCH.value;
+    startListeningOnLaunch = startListening === true || startListening === 'true';
+    localStorage.setItem('START_LISTENING_ON_LAUNCH', String(startListeningOnLaunch));
+  }
+  if (settings.SKIP_TRANSCRIPT_REVIEW) {
+    var skipReview = settings.SKIP_TRANSCRIPT_REVIEW.value;
+    skipTranscriptReview = skipReview === true || skipReview === 'true';
+    localStorage.setItem('SKIP_TRANSCRIPT_REVIEW', String(skipTranscriptReview));
+  }
+  if (settings.START_LISTENING_ON_LAUNCH || settings.SKIP_TRANSCRIPT_REVIEW) sendDictationSettings(2);
   if (geminiBackend==='direct' && settings.TEST_GEMINI &&
       (settings.TEST_GEMINI.value===true || settings.TEST_GEMINI.value==='true')) {
     var testUrl = 'https://generativelanguage.googleapis.com/v1beta/models/' +
@@ -700,8 +729,19 @@ function sendFontSize(retries) {
   });
 }
 
+function sendDictationSettings(retries) {
+  Pebble.sendAppMessage({
+    COMMAND: 'UPDATE_DICTATION_SETTINGS',
+    START_LISTENING_ON_LAUNCH: startListeningOnLaunch ? 1 : 0,
+    SKIP_TRANSCRIPT_REVIEW: skipTranscriptReview ? 1 : 0
+  }, null, function() {
+    if (retries > 0) setTimeout(function() { sendDictationSettings(retries - 1); }, 500);
+  });
+}
+
 Pebble.addEventListener('ready', function() {
   detectSpeakerFromInfo();
+  sendDictationSettings(2);
   refreshAgentInfo();
   sendAppearance();
   beginWeatherAppearance();
@@ -727,6 +767,19 @@ Pebble.addEventListener('appmessage', function(e) {
   }
 
   if (dict.COMMAND === 'DICTATION') {
+    var requestId = dict.REQUEST_ID;
+    if (typeof requestId === 'number' && requestId > 0) {
+      var duplicate = receivedDictationIds.indexOf(requestId) >= 0;
+      if (!duplicate) {
+        receivedDictationIds = receivedDictationIds.slice(-7);
+        receivedDictationIds.push(requestId);
+        // A PebbleKit JS restart may happen while the watch is waiting for its receipt.
+        localStorage.setItem('DICTATION_RECEIPTS', JSON.stringify(receivedDictationIds));
+      }
+      Pebble.sendAppMessage({COMMAND: 'DICTATION_RECEIVED', REQUEST_ID: requestId});
+      if (duplicate) return;
+    }
+
     // The C app sends VOLUME only for builds with PBL_SPEAKER.
     // This is authoritative even if getActiveWatchInfo reports an alias or
     // is unavailable when the phone-side JS first initializes.

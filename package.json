@@ -33,7 +33,9 @@
       "VG_SUNRISE",
       "VG_SUNSET",
       "VG_NEXT_SUNRISE",
-      "VG_NEXT_SUNSET"
+      "VG_NEXT_SUNSET",
+      "START_LISTENING_ON_LAUNCH",
+      "SKIP_TRANSCRIPT_REVIEW"
     ],
     "projectType": "native",
     "resources": {

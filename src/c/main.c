@@ -45,12 +45,21 @@ static Layer *s_arrow_layer;
 static Layer *s_pinwheel_layer;                 
 static AppTimer *s_reply_timer;
 static int32_t s_request_id;
+static AppTimer *s_launch_dictation_timer;
+static AppTimer *s_submission_timer;
+static unsigned int s_submission_attempts;
+static char s_pending_transcript[MAX_TEXT_LENGTH];
 static AppTimer *s_pinwheel_timer = NULL;       
 static int s_pinwheel_angle = 0;                
 static DictationSession *s_dictation_session;   
 static char s_gemini_text[MAX_TEXT_LENGTH];
 #define PERSIST_KEY_APPEARANCE 101
 #define PERSIST_KEY_TEXT_SIZE 437
+#define PERSIST_KEY_START_LISTENING_ON_LAUNCH 438
+#define PERSIST_KEY_SKIP_TRANSCRIPT_REVIEW 439
+#define PERSIST_KEY_REQUEST_ID 440
+static bool s_start_listening_on_launch = true;
+static bool s_skip_transcript_review = true;
 static bool s_large_text;
 static GFont response_font(void) {
   return fonts_get_system_font(s_large_text ? FONT_KEY_GOTHIC_28 : FONT_KEY_GOTHIC_24);
@@ -169,6 +178,10 @@ static void appearance_tick(struct tm *tick_time, TimeUnits units_changed) {
 
 static void set_ui_state(UIState state);       
 static void window_click_config_provider(void *context);
+static void start_dictation(void);
+static void send_pending_submission(void);
+static void clear_pending_submission(void);
+static void reply_timeout(void *context);
 
  
 #ifdef PBL_SPEAKER
@@ -560,18 +573,27 @@ static void watch_status_timer(void *data) {
 // =========================================================================
 
 static void select_short_click_handler(ClickRecognizerRef recognizer, void *context) {
-  #ifdef PBL_SPEAKER
-  if (s_speaker_open || s_buffer_count > 0 || !s_ignore_audio) {
-    s_ignore_audio = true;
-    stop_audio();                               
+  if (s_pending_transcript[0]) {
+    if (!s_submission_timer) {
+      s_submission_attempts = 0;
+      send_pending_submission();
+    }
+    return;
   }
-  #endif
-  set_ui_state(UI_STATE_IDLE);
-  send_watch_status();
-  dictation_session_start(s_dictation_session); 
+  if (s_launch_dictation_timer) {
+    app_timer_cancel(s_launch_dictation_timer);
+    s_launch_dictation_timer = NULL;
+  }
+  start_dictation();
+}
+
+static void launch_dictation(void *context) {
+  s_launch_dictation_timer = NULL;
+  if (s_start_listening_on_launch) start_dictation();
 }
 
 static void select_long_click_handler(ClickRecognizerRef recognizer, void *context) {
+  if (s_pending_transcript[0]) return;
   #ifdef PBL_SPEAKER
   if (s_speaker_open || s_buffer_count > 0) {
     s_ignore_audio = true;                      
@@ -695,6 +717,30 @@ static void inbox_received_callback(DictionaryIterator *iterator, void *context)
   if (solar_theme_receive(iterator)) { update_appearance(); return; }
   Tuple *command_tuple = dict_find(iterator, MESSAGE_KEY_COMMAND); 
   if (!command_tuple) return;                   
+  const char *command = command_tuple->value->cstring;
+
+  if (strcmp(command, "UPDATE_DICTATION_SETTINGS") == 0) {
+    Tuple *launch = dict_find(iterator, MESSAGE_KEY_START_LISTENING_ON_LAUNCH);
+    Tuple *skip = dict_find(iterator, MESSAGE_KEY_SKIP_TRANSCRIPT_REVIEW);
+    if (launch && (launch->value->int32 != 0) != s_start_listening_on_launch) {
+      s_start_listening_on_launch = launch->value->int32 != 0;
+      persist_write_bool(PERSIST_KEY_START_LISTENING_ON_LAUNCH, s_start_listening_on_launch);
+    }
+    if (skip && (skip->value->int32 != 0) != s_skip_transcript_review) {
+      s_skip_transcript_review = skip->value->int32 != 0;
+      persist_write_bool(PERSIST_KEY_SKIP_TRANSCRIPT_REVIEW, s_skip_transcript_review);
+    }
+    return;
+  }
+  if (strcmp(command, "DICTATION_RECEIVED") == 0) {
+    Tuple *request = dict_find(iterator, MESSAGE_KEY_REQUEST_ID);
+    if (s_pending_transcript[0] && request && request->value->int32 == s_request_id) {
+      clear_pending_submission();
+      set_ui_state(UI_STATE_THINKING);
+      s_reply_timer = app_timer_register(45000, reply_timeout, NULL);
+    }
+    return;
+  }
 
   if (strcmp(command_tuple->value->cstring, "UPDATE_APPEARANCE") == 0) {
     Tuple *mode = dict_find(iterator, MESSAGE_KEY_APPEARANCE_MODE);
@@ -713,11 +759,14 @@ static void inbox_received_callback(DictionaryIterator *iterator, void *context)
     return;
   }
   bool direct_test = strcmp(command_tuple->value->cstring, "DIRECT_TEST_RESULT") == 0;
-  if (direct_test && s_current_state == UI_STATE_THINKING) return;
+  if (direct_test && (s_current_state == UI_STATE_THINKING || s_pending_transcript[0])) return;
   if (direct_test || strncmp(command_tuple->value->cstring, "TEXT_RESPONSE", 13) == 0) {
     Tuple *request = dict_find(iterator, MESSAGE_KEY_REQUEST_ID);
-    if (request && (s_current_state != UI_STATE_THINKING ||
-                    request->value->int32 != s_request_id)) return;
+    if (request) {
+      if (request->value->int32 != s_request_id ||
+          (s_current_state != UI_STATE_THINKING && !s_pending_transcript[0])) return;
+      clear_pending_submission();
+    }
     #ifdef PBL_SPEAKER
       bool no_audio = false;
       stop_audio(); // Discard previous answer before accepting a new session.
@@ -888,47 +937,93 @@ static void request_failed(const char *message) {
 
 static void reply_timeout(void *context) {
   s_reply_timer = NULL;
-  if (s_current_state == UI_STATE_THINKING) request_failed("Timed out. Try again");
+  if (s_current_state == UI_STATE_THINKING) request_failed("No agent reply");
 }
 
-static void dictation_outbox_failed(DictionaryIterator *iterator, AppMessageResult reason, void *context) {
-  Tuple *request = dict_find(iterator, MESSAGE_KEY_REQUEST_ID);
-  if (request && request->value->int32 == s_request_id && s_current_state == UI_STATE_THINKING)
-    request_failed("Phone unavailable");
+static void clear_pending_submission(void) {
+  if (s_submission_timer) {
+    app_timer_cancel(s_submission_timer);
+    s_submission_timer = NULL;
+  }
+  s_pending_transcript[0] = '\0';
+}
+
+static void submission_timeout(void *context) {
+  s_submission_timer = NULL;
+  send_pending_submission();
+}
+
+static void send_pending_submission(void) {
+  static const uint32_t receipt_wait_ms[] = {1500, 3000, 5000};
+  if (s_submission_attempts >= ARRAY_LENGTH(receipt_wait_ms)) {
+    request_failed("Select to resend");
+    return;
+  }
+
+  set_ui_state(UI_STATE_THINKING);
+  text_layer_set_text(s_prompt_layer, s_submission_attempts ? "Retrying..." : "Sending...");
+  DictionaryIterator *iter;
+  if (app_message_outbox_begin(&iter) == APP_MSG_OK) {
+#ifdef PBL_SPEAKER
+    const int32_t has_speaker = 1;
+    const int32_t volume = (int)(s_volume * 100.0f + 0.5f);
+#else
+    const int32_t has_speaker = 0;
+    const int32_t volume = 0;
+#endif
+    if (dict_write_cstring(iter, MESSAGE_KEY_COMMAND, "DICTATION") != DICT_OK ||
+        dict_write_int32(iter, MESSAGE_KEY_REQUEST_ID, s_request_id) != DICT_OK ||
+        dict_write_int32(iter, MESSAGE_KEY_SPEAKER_CAPABLE, has_speaker) != DICT_OK ||
+        dict_write_int32(iter, MESSAGE_KEY_VOLUME, volume) != DICT_OK ||
+        dict_write_cstring(iter, MESSAGE_KEY_TEXT, s_pending_transcript) != DICT_OK) {
+      clear_pending_submission();
+      request_failed("Transcript too long");
+      return;
+    }
+    app_message_outbox_send();
+  }
+  // A transport failure and an unconfirmed send both use the same retry path.
+  s_submission_timer = app_timer_register(receipt_wait_ms[s_submission_attempts++], submission_timeout, NULL);
+  if (!s_submission_timer) request_failed("Select to resend");
 }
 
 static void dictation_session_callback(DictationSession *session, DictationSessionStatus status, char *transcription, void *context) {
-  if (status != DictationSessionStatusSuccess) {
+  if (status != DictationSessionStatusSuccess || !transcription || !transcription[0]) {
     request_failed(status == DictationSessionStatusFailureTranscriptionRejected
                    ? "Select to talk" : "Dictation failed. Retry");
     return;
   }
 
-  DictionaryIterator *iter;
-  if (app_message_outbox_begin(&iter) != APP_MSG_OK) {
-    request_failed("Phone unavailable");
-    return;
-  }
+  snprintf(s_pending_transcript, sizeof(s_pending_transcript), "%s", transcription);
   s_request_id = s_request_id >= INT32_MAX ? 1 : s_request_id + 1;
-  dict_write_cstring(iter, MESSAGE_KEY_COMMAND, "DICTATION");
-  dict_write_int32(iter, MESSAGE_KEY_REQUEST_ID, s_request_id);
-  dict_write_cstring(iter, MESSAGE_KEY_TEXT, transcription);
-#ifdef PBL_SPEAKER
-  dict_write_int32(iter, MESSAGE_KEY_SPEAKER_CAPABLE, 1);
-  dict_write_int32(iter, MESSAGE_KEY_VOLUME, (int)(s_volume * 100.0f + 0.5f));
-#else
-  dict_write_int32(iter, MESSAGE_KEY_SPEAKER_CAPABLE, 0);
-  dict_write_int32(iter, MESSAGE_KEY_VOLUME, 0);
-#endif
-  if (app_message_outbox_send() != APP_MSG_OK) {
-    request_failed("Phone unavailable");
-    return;
-  }
-  set_ui_state(UI_STATE_THINKING);
+  persist_write_int(PERSIST_KEY_REQUEST_ID, s_request_id);
+  s_submission_attempts = 0;
   set_status(NULL);
   text_layer_set_text(s_text_layer, "");
   update_text_layout();
-  s_reply_timer = app_timer_register(45000, reply_timeout, NULL);
+  send_pending_submission();
+}
+
+static void start_dictation(void) {
+#ifdef PBL_SPEAKER
+  if (s_speaker_open || s_buffer_count > 0 || !s_ignore_audio) {
+    s_ignore_audio = true;
+    stop_audio();
+  }
+#endif
+  set_ui_state(UI_STATE_IDLE);
+  if (!s_dictation_session) {
+    s_dictation_session = dictation_session_create(sizeof(s_pending_transcript), dictation_session_callback, NULL);
+  }
+  if (!s_dictation_session) {
+    request_failed("Dictation unavailable");
+    return;
+  }
+  dictation_session_enable_confirmation(s_dictation_session, !s_skip_transcript_review);
+  send_watch_status();
+  if (dictation_session_start(s_dictation_session) != DictationSessionStatusSuccess) {
+    request_failed("Dictation unavailable");
+  }
 }
 
 // =========================================================================
@@ -1032,14 +1127,20 @@ static void main_window_load(Window *window) {
     layer_add_child(window_layer, text_layer_get_layer(s_volume_text_layer));
   #endif
 
-  s_dictation_session = dictation_session_create(sizeof(s_gemini_text), dictation_session_callback, NULL);
-
   update_appearance();
   set_ui_state(UI_STATE_IDLE);
+  if (s_start_listening_on_launch) {
+    s_launch_dictation_timer = app_timer_register(250, launch_dictation, NULL);
+  }
   app_timer_register(1200, watch_status_timer, NULL); 
 }
 
 static void main_window_unload(Window *window) {
+  if (s_launch_dictation_timer) {
+    app_timer_cancel(s_launch_dictation_timer);
+    s_launch_dictation_timer = NULL;
+  }
+  clear_pending_submission();
   if (s_reply_timer) {
     app_timer_cancel(s_reply_timer);
     s_reply_timer = NULL;
@@ -1080,6 +1181,14 @@ static void main_window_unload(Window *window) {
 
 static void init() {
   solar_theme_load();
+  if (persist_exists(PERSIST_KEY_START_LISTENING_ON_LAUNCH)) {
+    s_start_listening_on_launch = persist_read_bool(PERSIST_KEY_START_LISTENING_ON_LAUNCH);
+  }
+  if (persist_exists(PERSIST_KEY_SKIP_TRANSCRIPT_REVIEW)) {
+    s_skip_transcript_review = persist_read_bool(PERSIST_KEY_SKIP_TRANSCRIPT_REVIEW);
+  }
+  s_request_id = persist_exists(PERSIST_KEY_REQUEST_ID) ? persist_read_int(PERSIST_KEY_REQUEST_ID)
+                                                       : (int32_t)(time(NULL) & INT32_MAX);
   s_large_text = persist_exists(PERSIST_KEY_TEXT_SIZE) && persist_read_bool(PERSIST_KEY_TEXT_SIZE);
   if (persist_exists(PERSIST_KEY_APPEARANCE)) {
     int mode = persist_read_int(PERSIST_KEY_APPEARANCE);
@@ -1095,8 +1204,9 @@ static void init() {
   #endif
   
   app_message_register_inbox_received(inbox_received_callback);
-  app_message_register_outbox_failed(dictation_outbox_failed);
-  app_message_open(12000, 1024);                
+  uint32_t outbox_size = app_message_outbox_size_maximum();
+  if (outbox_size > MAX_TEXT_LENGTH + 64) outbox_size = MAX_TEXT_LENGTH + 64;
+  app_message_open(12000, outbox_size);
   
   s_main_window = window_create();              
   window_set_window_handlers(s_main_window, (WindowHandlers) {

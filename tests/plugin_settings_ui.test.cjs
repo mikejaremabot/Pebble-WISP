@@ -3,6 +3,7 @@ const fs=require('node:fs'),vm=require('node:vm'),path=require('node:path'),asse
 const root=path.join(__dirname,'..');
 const storage={GEMINI_BACKEND:'plugin',TTS_BACKEND:'plugin',GEMINI_API_KEY:'existing-gemini-direct',TTS_API_KEY:'existing-tts-direct'};
 const listeners={},items=new Map(),events={};
+const sent=[];
 let clayInstances=0,renderedConfigs=[];
 function Clay(config,customizer){
   clayInstances++;
@@ -39,7 +40,7 @@ const Pebble={getActiveWatchInfo:()=>({platform:'emery'}),
  enumeratePlugins:()=>[{uuid:'2c5edc42-b096-4f76-b284-1f27907e6501',name:'AI Conversation',actions:[{name:'send_to_agent',parameters:{properties:{message:{type:'string'}}}}]},
  {uuid:'3f97d5c5-bc28-48ba-b4af-e7ad7f6000f0',name:'ChatGPT',actions:[{name:'send_to_agent',parameters:{properties:{message:{type:'string'}}}}]}],
  addEventListener:(name,fn)=>{listeners[name]=fn;},
- sendAppMessage:(value,ok)=>{if(ok)ok();},openURL:()=>{}};
+ sendAppMessage:(value,ok)=>{sent.push({...value});if(ok)ok();},openURL:()=>{}};
 const localStorage={getItem:key=>Object.prototype.hasOwnProperty.call(storage,key)?storage[key]:null,
   setItem:(k,v)=>{storage[k]=String(v);},removeItem:k=>{delete storage[k];}};
 const ctx={Pebble,localStorage,Date,Math,JSON,Promise,console,atob:()=>'',setTimeout,clearTimeout,
@@ -67,6 +68,8 @@ assert.equal(synced.GEMINI_BACKEND,'agent:2c5edc42-b096-4f76-b284-1f27907e6501')
 assert.equal(synced.TTS_BACKEND,'plugin');
 assert.equal(synced.GEMINI_MODEL,'gemini-3.8-flash');
 assert.equal(synced.TTS_VOICE,'en-US-Wavenet-F');
+assert.equal(synced.START_LISTENING_ON_LAUNCH,true);
+assert.equal(synced.SKIP_TRANSCRIPT_REVIEW,true);
 assert.equal(shown('GEMINI_API_KEY'),false);
 assert.equal(storage.GEMINI_BACKEND,'agent:2c5edc42-b096-4f76-b284-1f27907e6501');
 const configuredOptions=JSON.stringify(app.match(/options:AgentPlugins.options\(Pebble,geminiBackend\)/));
@@ -106,6 +109,43 @@ assert.equal(storage.GEMINI_MODEL,undefined);
 assert.equal(storage.TTS_VOICE,'en-US-Wavenet-F');
 assert.equal(storage.TTS_BACKEND,'plugin');
 assert.equal(storage.TTS_PROVIDER_MIGRATED_V2,'true');
+
+listeners.webviewclosed({response:encodeURIComponent(JSON.stringify({
+ START_LISTENING_ON_LAUNCH:{value:false}
+}))});
+assert.equal(storage.START_LISTENING_ON_LAUNCH,'false');
+assert.deepEqual(sent.at(-1),{
+ COMMAND:'UPDATE_DICTATION_SETTINGS', START_LISTENING_ON_LAUNCH:0, SKIP_TRANSCRIPT_REVIEW:1
+});
+listeners.webviewclosed({response:encodeURIComponent(JSON.stringify({
+ SKIP_TRANSCRIPT_REVIEW:{value:'false'}
+}))});
+assert.equal(storage.SKIP_TRANSCRIPT_REVIEW,'false');
+assert.deepEqual(sent.at(-1),{
+ COMMAND:'UPDATE_DICTATION_SETTINGS', START_LISTENING_ON_LAUNCH:0, SKIP_TRANSCRIPT_REVIEW:0
+});
+listeners.showConfiguration();
+const dictationSettings=JSON.parse(storage['clay-settings']);
+assert.equal(dictationSettings.START_LISTENING_ON_LAUNCH,false);
+assert.equal(dictationSettings.SKIP_TRANSCRIPT_REVIEW,false);
+
+const dispatched=[];
+const recordDispatch=(text,skipAudio,id)=>dispatched.push({text,id});
+const submit=id=>listeners.appmessage({payload:{COMMAND:'DICTATION',TEXT:'Test prompt',REQUEST_ID:id}});
+ctx.fetchGeminiResponse=recordDispatch;
+submit(100);
+submit(100);
+// Recreate the PebbleKit runtime and its callbacks with the same phone storage.
+const restarted={...ctx};
+vm.runInNewContext(app,restarted);
+restarted.fetchGeminiResponse=recordDispatch;
+submit(100);
+submit(101);
+submit(100);
+assert.deepEqual(dispatched,[{text:'Test prompt',id:100},{text:'Test prompt',id:101}]);
+assert.deepEqual(sent.filter(message=>message.COMMAND==='DICTATION_RECEIVED').map(message=>message.REQUEST_ID),
+ [100,100,100,101,100],'retries should get receipts without dispatching the prompt again');
+
 assert.doesNotMatch(app,/messageKey:['"]ENABLE_TTS['"]/);
 assert.match(app,/value:'none'/);
 const manifest=JSON.parse(fs.readFileSync(path.join(root,'package.json'),'utf8'));
